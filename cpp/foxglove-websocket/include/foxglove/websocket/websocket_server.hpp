@@ -137,7 +137,7 @@ public:
 
   void broadcastMessage(ChannelId chanId, uint64_t timestamp, const uint8_t* payload,
                         size_t payloadSize, uint8_t priority) override;
-  void sendMessage(ConnHandle clientHandle, ChannelId chanId, uint64_t timestamp,
+  bool sendMessage(ConnHandle clientHandle, ChannelId chanId, uint64_t timestamp,
                    const uint8_t* payload, size_t payloadSize, uint8_t priority) override;
   void sendStatusAndLogMsg(ConnHandle clientHandle, const StatusLevel level,
                            const std::string& message,
@@ -288,6 +288,35 @@ template <typename ServerConfiguration>
 inline bool Server<ServerConfiguration>::validateConnection(ConnHandle hdl) {
   auto con = _server.get_con_from_hdl(hdl);
 
+  if (_options.validateConnectionHandler) {
+    ConnectionRequest req{
+      con->get_resource(),
+      con->get_request_header("Origin"),
+      con->get_request_header("Authorization"),
+      remoteEndpointString(hdl),
+    };
+    const auto result = _options.validateConnectionHandler(req);
+    if (!result.accept) {
+      websocketpp::http::status_code::value status = websocketpp::http::status_code::forbidden;
+      switch (result.statusCode) {
+        case 401:
+          status = websocketpp::http::status_code::unauthorized;
+          break;
+        case 403:
+          status = websocketpp::http::status_code::forbidden;
+          break;
+        default:
+          status = websocketpp::http::status_code::forbidden;
+          break;
+      }
+      con->set_status(status);
+      con->set_body(result.reason);
+      _server.get_alog().write(APP, "Rejecting client " + req.remoteEndpoint + " with status " +
+                                      std::to_string(static_cast<int>(status)));
+      return false;
+    }
+  }
+
   const auto& subprotocols = con->get_requested_subprotocols();
   if (std::find(subprotocols.begin(), subprotocols.end(), SUPPORTED_SUBPROTOCOL) !=
       subprotocols.end()) {
@@ -304,7 +333,11 @@ template <typename ServerConfiguration>
 inline void Server<ServerConfiguration>::handleConnectionOpened(ConnHandle hdl) {
   auto con = _server.get_con_from_hdl(hdl);
   const auto endpoint = remoteEndpointString(hdl);
-  _server.get_alog().write(APP, "Client " + endpoint + " connected via " + con->get_resource());
+  const auto resource = con->get_resource();
+  const auto queryPos = resource.find_first_of("?#");
+  const auto safeResource =
+    (queryPos == std::string::npos) ? resource : resource.substr(0, queryPos);
+  _server.get_alog().write(APP, "Client " + endpoint + " connected via " + safeResource);
 
   {
     std::unique_lock<std::shared_mutex> lock(_clientsMutex);
@@ -443,6 +476,9 @@ inline void Server<ServerConfiguration>::setHandlers(ServerHandlers<ConnHandle>&
 template <typename ServerConfiguration>
 inline void Server<ServerConfiguration>::stop() {
   if (_server.stopped()) {
+    if (_handlerCallbackQueue) {
+      _handlerCallbackQueue->stop();
+    }
     return;
   }
 
@@ -512,6 +548,10 @@ inline void Server<ServerConfiguration>::stop() {
     _serverThread->join();
     _serverThread.reset();
     _server.get_alog().write(APP, "WebSocket server run loop terminated");
+  }
+
+  if (_handlerCallbackQueue) {
+    _handlerCallbackQueue->stop();
   }
 
   std::unique_lock<std::shared_mutex> lock(_clientsMutex);
@@ -1001,13 +1041,13 @@ bool Server<ServerConfiguration>::shouldMessageBeDropped(
 }
 
 template <typename ServerConfiguration>
-inline void Server<ServerConfiguration>::sendMessage(ConnHandle clientHandle, ChannelId chanId,
+inline bool Server<ServerConfiguration>::sendMessage(ConnHandle clientHandle, ChannelId chanId,
                                                      uint64_t timestamp, const uint8_t* payload,
                                                      size_t payloadSize, uint8_t priority) {
   websocketpp::lib::error_code ec;
   const auto con = _server.get_con_from_hdl(clientHandle, ec);
   if (ec || !con) {
-    return;
+    return false;
   }
 
   // Message dropping
@@ -1017,7 +1057,7 @@ inline void Server<ServerConfiguration>::sendMessage(ConnHandle clientHandle, Ch
                           "Message dropped, priority level: " + std::to_string(priority));
     };
     FOXGLOVE_DEBOUNCE(logFn, 2500)
-    return;
+    return false;
   }
 
   SubscriptionId subId = std::numeric_limits<SubscriptionId>::max();
@@ -1026,13 +1066,13 @@ inline void Server<ServerConfiguration>::sendMessage(ConnHandle clientHandle, Ch
     std::shared_lock<std::shared_mutex> lock(_clientsMutex);
     const auto clientHandleAndInfoIt = _clients.find(clientHandle);
     if (clientHandleAndInfoIt == _clients.end()) {
-      return;  // Client got removed in the meantime.
+      return false;  // Client got removed in the meantime.
     }
 
     const auto& client = clientHandleAndInfoIt->second;
     const auto& subs = client.subscriptionsByChannel.find(chanId);
     if (subs == client.subscriptionsByChannel.end()) {
-      return;  // Client not subscribed to this channel.
+      return false;  // Client not subscribed to this channel.
     }
     subId = subs->second;
   }
@@ -1048,7 +1088,8 @@ inline void Server<ServerConfiguration>::sendMessage(ConnHandle clientHandle, Ch
 
   message->set_payload(msgHeader.data(), msgHeader.size());
   message->append_payload(payload, payloadSize);
-  con->send(message);
+  const auto sendEc = con->send(message);
+  return !sendEc;
 }
 
 template <typename ServerConfiguration>
@@ -1256,7 +1297,11 @@ void Server<ServerConfiguration>::handleSubscribe(const nlohmann::json& payload,
   std::unordered_map<ChannelId, SubscriptionId> clientSubscriptionsByChannel;
   {
     std::shared_lock<std::shared_mutex> clientsLock(_clientsMutex);
-    clientSubscriptionsByChannel = _clients.at(hdl).subscriptionsByChannel;
+    auto clientIt = _clients.find(hdl);
+    if (clientIt == _clients.end()) {
+      return;
+    }
+    clientSubscriptionsByChannel = clientIt->second.subscriptionsByChannel;
   }
 
   const auto findSubscriptionBySubId =
@@ -1278,17 +1323,30 @@ void Server<ServerConfiguration>::handleSubscribe(const nlohmann::json& payload,
                             " was already used; ignoring subscription");
       continue;
     }
-    const auto& channelIt = _channels.find(channelId);
-    if (channelIt == _channels.end()) {
+    bool channelExists = false;
+    {
+      std::shared_lock<std::shared_mutex> channelsLock(_channelsMutex);
+      channelExists = (_channels.find(channelId) != _channels.end());
+    }
+    if (!channelExists) {
       sendStatusAndLogMsg(
         hdl, StatusLevel::Warning,
         "Channel " + std::to_string(channelId) + " is not available; ignoring subscription");
       continue;
     }
 
-    _handlers.subscribeHandler(channelId, hdl);
-    std::unique_lock<std::shared_mutex> clientsLock(_clientsMutex);
-    _clients.at(hdl).subscriptionsByChannel.emplace(channelId, subId);
+    {
+      std::unique_lock<std::shared_mutex> clientsLock(_clientsMutex);
+      auto clientIt = _clients.find(hdl);
+      if (clientIt == _clients.end()) {
+        return;
+      }
+      clientIt->second.subscriptionsByChannel.emplace(channelId, subId);
+    }
+    clientSubscriptionsByChannel.emplace(channelId, subId);
+    if (_handlers.subscribeHandler) {
+      _handlers.subscribeHandler(channelId, hdl);
+    }
   }
 }
 

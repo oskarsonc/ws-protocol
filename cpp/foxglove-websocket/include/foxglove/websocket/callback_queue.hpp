@@ -29,8 +29,21 @@ public:
   void stop() {
     _quit = true;
     _cv.notify_all();
-    for (auto& thread : _workerThreads) {
-      thread.join();
+    std::vector<std::thread> threads;
+    {
+      std::unique_lock<std::mutex> lock(_stopMutex);
+      threads.swap(_workerThreads);
+    }
+    const auto currentId = std::this_thread::get_id();
+    for (auto& thread : threads) {
+      if (!thread.joinable()) {
+        continue;
+      }
+      if (thread.get_id() == currentId) {
+        thread.detach();
+      } else {
+        thread.join();
+      }
     }
   }
 
@@ -73,6 +86,7 @@ private:
   LogCallback _logCallback;
   std::atomic<bool> _quit;
   std::mutex _mutex;
+  std::mutex _stopMutex;
   std::condition_variable _cv;
   std::deque<std::function<void(void)>> _callbackQueue;
   std::vector<std::thread> _workerThreads;

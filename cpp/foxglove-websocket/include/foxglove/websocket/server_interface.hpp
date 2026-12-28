@@ -48,6 +48,19 @@ class ServiceError : public ExeptionWithId<ServiceId> {
   using ExeptionWithId::ExeptionWithId;
 };
 
+struct ConnectionRequest {
+  std::string resource;
+  std::string origin;
+  std::string authorization;
+  std::string remoteEndpoint;
+};
+
+struct ConnectionValidationResult {
+  bool accept = true;
+  uint16_t statusCode = 403;
+  std::string reason;
+};
+
 struct ServerOptions {
   std::vector<std::string> capabilities;
   std::vector<std::string> supportedEncodings;
@@ -62,6 +75,7 @@ struct ServerOptions {
   bool useCompression = false;
   std::vector<std::regex> clientTopicWhitelistPatterns;
   size_t numCallbackThreads = 1;
+  std::function<ConnectionValidationResult(const ConnectionRequest&)> validateConnectionHandler;
 };
 
 template <typename ConnectionHandle>
@@ -117,7 +131,7 @@ public:
 
   virtual void broadcastMessage(ChannelId chanId, uint64_t timestamp, const uint8_t* payload,
                                 size_t payloadSize, uint8_t priority) = 0;
-  virtual void sendMessage(ConnectionHandle clientHandle, ChannelId chanId, uint64_t timestamp,
+  virtual bool sendMessage(ConnectionHandle clientHandle, ChannelId chanId, uint64_t timestamp,
                            const uint8_t* payload, size_t payloadSize, uint8_t priority) = 0;
   virtual void broadcastTime(uint64_t timestamp) = 0;
   virtual void sendServiceResponse(ConnectionHandle clientHandle,
